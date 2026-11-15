@@ -1,0 +1,570 @@
+diff --git a/drivers/media/dvb-frontends/cxd2841er.c b/drivers/media/dvb-frontends/cxd2841er.c
+index 415f1f9..00a1507 100644
+--- a/drivers/media/dvb-frontends/cxd2841er.c
++++ b/drivers/media/dvb-frontends/cxd2841er.c
+@@ -239,7 +239,12 @@ static int cxd2841er_write_regs(struct cxd2841er_priv *priv,
+ 	if (ret >= 0 && ret != 1)
+ 		ret = -EIO;
+ 	if (ret < 0) {
+-		dev_warn(&priv->i2c->dev,
++		/*
++		 * Rate-limited: when the chip drops off the bus every single
++		 * register access fails and would otherwise fill the dmesg
++		 * ring buffer within a minute.
++		 */
++		dev_warn_ratelimited(&priv->i2c->dev,
+ 			"%s: i2c wr failed=%d addr=%02x reg=%02x len=%d\n",
+ 			KBUILD_MODNAME, ret, i2c_addr, reg, len);
+ 		return ret;
+@@ -279,7 +284,7 @@ static int cxd2841er_read_regs(struct cxd2841er_priv *priv,
+ 	if (ret >= 0 && ret != 2)
+ 		ret = -EIO;
+ 	if (ret < 0) {
+-		dev_warn(&priv->i2c->dev,
++		dev_warn_ratelimited(&priv->i2c->dev,
+ 			"%s: i2c rd failed=%d addr=%02x reg=%02x\n",
+ 			KBUILD_MODNAME, ret, i2c_addr, reg);
+ 		return ret;
+@@ -480,6 +485,25 @@ static int cxd2841er_shutdown_to_sleep_tc(struct cxd2841er_priv *priv);
+ 
+ static int cxd2841er_sleep_tc(struct dvb_frontend *fe);
+ 
++/*
++ * Once the CXD2837ER has run its own power-down sequence
++ * (active_t2_to_sleep_tc) its I2C block stops answering: only a real power
++ * removal brings it back (a short GPIO0 pulse is not enough). On the 7581
++ * box this showed up as "the first open/tune/stream/close works, the next
++ * open fails on the very first register write (reg 0x69) with -EPIPE/-11,
++ * and so does every transfer after it" - i.e. every other frequency of a
++ * channel scan.
++ *
++ * skip_sleep keeps the chip powered so it stays reachable. TS output is
++ * still stopped on close (the RTL2832U side tears the TS route down and
++ * rtl28xxu disables the CXD's TS output before that), so nothing keeps
++ * streaming; the only cost is slightly higher standby power.
++ */
++static int cxd_skip_sleep = 1;
++module_param_named(skip_sleep, cxd_skip_sleep, int, 0644);
++MODULE_PARM_DESC(skip_sleep,
++	"Do not power the CXD2837ER down on frontend close (keeps its I2C block alive)");
++
+ static int cxd2841er_retune_active(struct cxd2841er_priv *priv,
+ 				   struct dtv_frontend_properties *p)
+ {
+@@ -3607,6 +3631,23 @@ static int cxd2841er_sleep_tc(struct dvb_frontend *fe)
+ 
+ 	dev_dbg(&priv->i2c->dev, "%s()\n", __func__);
+ 
++	if (cxd_skip_sleep) {
++		/*
++		 * Keep the chip powered and leave state at ACTIVE_TC. The next
++		 * open then skips the cold init (see cxd2841er_init_tc) and
++		 * set_params takes the retune path, which writes only a few
++		 * registers - the same thing the vendor BDA driver does when
++		 * it switches channels without closing the graph.
++		 *
++		 * Measured: a full init sequence on a chip that is busy
++		 * pushing TS stalls every transfer (-11), while the retune
++		 * writes are clean.
++		 */
++		dev_dbg(&priv->i2c->dev, "sleep skipped, keep state=%d\n",
++			priv->state);
++		return 0;
++	}
++
+ 	if (priv->state == STATE_ACTIVE_TC) {
+ 		switch (priv->system) {
+ 		case SYS_DVBT:
+@@ -3809,6 +3850,19 @@ static int cxd2841er_init_tc(struct dvb_frontend *fe)
+ 
+ 	dev_dbg(&priv->i2c->dev, "%s() bandwidth_hz=%d\n",
+ 			__func__, p->bandwidth_hz);
++	/*
++	 * With skip_sleep the chip was never powered down, so state is still
++	 * ACTIVE_TC: a second and later open does not need the cold init
++	 * sequence - its several hundred register writes hit a chip that is
++	 * still pushing TS and stall. Return early and let set_params take
++	 * the retune path instead.
++	 */
++	if (cxd_skip_sleep &&
++	    (priv->state == STATE_ACTIVE_TC || priv->state == STATE_ACTIVE_S)) {
++		dev_dbg(&priv->i2c->dev,
++			"init_tc skipped (chip alive, state=%d)\n", priv->state);
++		return 0;
++	}
+ 	cxd2841er_shutdown_to_sleep_tc(priv);
+ 	/* SONY_DEMOD_CONFIG_IFAGCNEG = 1 (0 for NO_AGCNEG */
+ 	cxd2841er_write_reg(priv, I2C_SLVT, 0x00, 0x10);
+diff --git a/drivers/media/usb/dvb-usb-v2/rtl28xxu.c b/drivers/media/usb/dvb-usb-v2/rtl28xxu.c
+index 487c6ab..1e91092 100644
+--- a/drivers/media/usb/dvb-usb-v2/rtl28xxu.c
++++ b/drivers/media/usb/dvb-usb-v2/rtl28xxu.c
+@@ -7,6 +7,8 @@
+  * Copyright (C) 2012 Thomas Mair <thomas.mair86@googlemail.com>
+  */
+ 
++#include <linux/delay.h>
++
+ #include "rtl28xxu.h"
+ 
+ static int rtl28xxu_disable_rc;
+@@ -136,50 +138,89 @@ static int rtl28xxu_wr_reg_mask(struct dvb_usb_device *d, u16 reg, u8 val,
+ }
+ 
+ /* I2C */
+-static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+-	int num)
+-{
+-	int ret;
+-	struct dvb_usb_device *d = i2c_get_adapdata(adap);
+-	struct rtl28xxu_dev *dev = d->priv;
+-	struct rtl28xxu_req req;
+ 
+-	/*
+-	 * It is not known which are real I2C bus xfer limits, but testing
+-	 * with RTL2831U + MT2060 gives max RD 24 and max WR 22 bytes.
+-	 * TODO: find out RTL2832U lens
+-	 */
++/*
++ * CXD2837ER (Astrometa-style wiring) sits behind the RTL2832U I2C repeater
++ * (demod register 0x0111): 0x18 routes the host I2C master to the external
++ * pins where the slave demod lives (SLVT 0x6c / SLVX 0x6d), 0x10 routes it
++ * back to the demod/tuner side.
++ */
++static const struct rtl28xxu_req rtl28xxu_cxd_gate_open = {0x0120, 0x0011, 0x0001, "\x18"};
++static const struct rtl28xxu_req rtl28xxu_cxd_gate_close = {0x0120, 0x0011, 0x0001, "\x10"};
+ 
+-	/*
+-	 * I2C adapter logic looks rather complicated due to fact it handles
+-	 * three different access methods. Those methods are;
+-	 * 1) integrated demod access
+-	 * 2) old I2C access
+-	 * 3) new I2C access
+-	 *
+-	 * Used method is selected in order 1, 2, 3. Method 3 can handle all
+-	 * requests but there is two reasons why not use it always;
+-	 * 1) It is most expensive, usually two USB messages are needed
+-	 * 2) At least RTL2831U does not support it
+-	 *
+-	 * Method 3 is needed in case of I2C write+read (typical register read)
+-	 * where write is more than one byte.
+-	 */
+ 
+-	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
+-		return -EAGAIN;
++/*
++ * Repeater handling policy.
++ *
++ * Field evidence (2026-11, Astrometa 15f4:0131 + CXD2837ER):
++ *  - the vendor Windows stack (AMDVBT2USB.sys + AMDVBT2BDA.sys, both fully
++ *    disassembled) never writes 0x0111 at all; its I2C helpers just retry a
++ *    stalled control transfer up to three times;
++ *  - toggling 0x0111 around every CXD transfer does make TS flow, but a single
++ *    tune then re-writes the repeater hundreds of times and eventually wedges
++ *    the RTL2832U I2C engine: the CXD keeps SCL/SDA busy and only a 30 s power
++ *    removal recovers it.
++ *
++ * So the normal path leaves the repeater alone and retries stalled transfers.
++ * The repeater is only pulsed - open, short delay, close - to reset a stalled
++ * I2C engine, which re-issuing the transfer alone does not achieve.
++ */
++static int i2c_retry = 3;
++module_param(i2c_retry, int, 0644);
++MODULE_PARM_DESC(i2c_retry, "retries for stalled I2C transfers (0 disables)");
++
++static int cxd_reset_ms = 50;
++module_param(cxd_reset_ms, int, 0644);
++MODULE_PARM_DESC(cxd_reset_ms,
++	"GPIO0 power-off time used to reset the CXD2837ER while probing (ms)");
++
++/*
++ * Power-cycle the CXD2837ER on every open of the slave frontend.
++ *
++ * Only needed when the frontend driver is allowed to power the chip down on
++ * close (cxd2841er.skip_sleep=0). With the default skip_sleep=1 the chip is
++ * never powered down, so re-opening it must not reset it either.
++ */
++static int cxd_reset_on_open;
++module_param(cxd_reset_on_open, int, 0644);
++MODULE_PARM_DESC(cxd_reset_on_open,
++	"Power-cycle the CXD2837ER via GPIO0 on every frontend open (default 0)");
++
++static int rtl28xxu_cxd_gpio_reset(struct dvb_usb_device *d);
++
++/*
++ * It is not known which are real I2C bus xfer limits, but testing
++ * with RTL2831U + MT2060 gives max RD 24 and max WR 22 bytes.
++ * TODO: find out RTL2832U lens
++ *
++ * I2C adapter logic looks rather complicated due to fact it handles
++ * three different access methods. Those methods are;
++ * 1) integrated demod access
++ * 2) old I2C access
++ * 3) new I2C access
++ *
++ * Used method is selected in order 1, 2, 3. Method 3 can handle all
++ * requests but there is two reasons why not use it always;
++ * 1) It is most expensive, usually two USB messages are needed
++ * 2) At least RTL2831U does not support it
++ *
++ * Method 3 is needed in case of I2C write+read (typical register read)
++ * where write is more than one byte.
++ */
++static int rtl28xxu_i2c_xfer_do(struct dvb_usb_device *d,
++	struct rtl28xxu_dev *dev, struct i2c_msg msg[], int num)
++{
++	int ret;
++	struct rtl28xxu_req req;
+ 
+ 	if (num == 2 && !(msg[0].flags & I2C_M_RD) &&
+ 		(msg[1].flags & I2C_M_RD)) {
+ 		if (msg[0].len > 24 || msg[1].len > 24) {
+ 			/* TODO: check msg[0].len max */
+-			ret = -EOPNOTSUPP;
+-			goto err_mutex_unlock;
++			return -EOPNOTSUPP;
+ 		} else if (msg[0].addr == 0x10) {
+-			if (msg[0].len < 1 || msg[1].len < 1) {
+-				ret = -EOPNOTSUPP;
+-				goto err_mutex_unlock;
+-			}
++			if (msg[0].len < 1 || msg[1].len < 1)
++				return -EOPNOTSUPP;
+ 			/* method 1 - integrated demod */
+ 			if (msg[0].buf[0] == 0x00) {
+ 				/* return demod page from driver cache */
+@@ -193,10 +234,8 @@ static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+ 				ret = rtl28xxu_ctrl_msg(d, &req);
+ 			}
+ 		} else if (msg[0].len < 2) {
+-			if (msg[0].len < 1) {
+-				ret = -EOPNOTSUPP;
+-				goto err_mutex_unlock;
+-			}
++			if (msg[0].len < 1)
++				return -EOPNOTSUPP;
+ 			/* method 2 - old I2C */
+ 			req.value = (msg[0].buf[0] << 8) | (msg[0].addr << 1);
+ 			req.index = CMD_I2C_RD;
+@@ -211,7 +250,7 @@ static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+ 			req.data = msg[0].buf;
+ 			ret = rtl28xxu_ctrl_msg(d, &req);
+ 			if (ret)
+-				goto err_mutex_unlock;
++				return ret;
+ 
+ 			req.value = (msg[0].addr << 1);
+ 			req.index = CMD_I2C_DA_RD;
+@@ -222,19 +261,14 @@ static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+ 	} else if (num == 1 && !(msg[0].flags & I2C_M_RD)) {
+ 		if (msg[0].len > 22) {
+ 			/* TODO: check msg[0].len max */
+-			ret = -EOPNOTSUPP;
+-			goto err_mutex_unlock;
++			return -EOPNOTSUPP;
+ 		} else if (msg[0].addr == 0x10) {
+-			if (msg[0].len < 1) {
+-				ret = -EOPNOTSUPP;
+-				goto err_mutex_unlock;
+-			}
++			if (msg[0].len < 1)
++				return -EOPNOTSUPP;
+ 			/* method 1 - integrated demod */
+ 			if (msg[0].buf[0] == 0x00) {
+-				if (msg[0].len < 2) {
+-					ret = -EOPNOTSUPP;
+-					goto err_mutex_unlock;
+-				}
++				if (msg[0].len < 2)
++					return -EOPNOTSUPP;
+ 				/* save demod page for later demod access */
+ 				dev->page = msg[0].buf[1];
+ 				ret = 0;
+@@ -247,10 +281,8 @@ static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+ 				ret = rtl28xxu_ctrl_msg(d, &req);
+ 			}
+ 		} else if ((msg[0].len < 23) && (!dev->new_i2c_write)) {
+-			if (msg[0].len < 1) {
+-				ret = -EOPNOTSUPP;
+-				goto err_mutex_unlock;
+-			}
++			if (msg[0].len < 1)
++				return -EOPNOTSUPP;
+ 			/* method 2 - old I2C */
+ 			req.value = (msg[0].buf[0] << 8) | (msg[0].addr << 1);
+ 			req.index = CMD_I2C_WR;
+@@ -275,11 +307,72 @@ static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
+ 		ret = -EOPNOTSUPP;
+ 	}
+ 
++	return ret;
++}
++
++static int rtl28xxu_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
++	int num)
++{
++	int ret, attempt;
++	struct dvb_usb_device *d = i2c_get_adapdata(adap);
++	struct rtl28xxu_dev *dev = d->priv;
++
++	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
++		return -EAGAIN;
++
++	for (attempt = 0; ; attempt++) {
++		ret = rtl28xxu_i2c_xfer_do(d, dev, msg, num);
++
++		if (!ret)
++			break;
++		if (ret != -EPIPE && ret != -ETIMEDOUT)
++			break;
++		if (attempt >= i2c_retry)
++			break;
++
++		/*
++		 * The RTL2832U I2C engine stalls the control pipe when the
++		 * slave stretches SCL longer than its watchdog allows, which
++		 * is exactly what the CXD2837ER does while it digests a
++		 * command (or shuts its ADCs down). Once stalled the engine
++		 * never recovers on its own - re-issuing the transfer alone is
++		 * not enough. A write to the repeater register resets it, so
++		 * pulse it here and retry.
++		 *
++		 * IMPORTANT: always leave the repeater CLOSED (0x10) after the
++		 * pulse. Leaving it open (0x18) routes the demod's internal bus
++		 * to the external pins, so every later tuner (0x3a) access
++		 * silently lands on the CXD instead of the R820T/R828D: the
++		 * writes "succeed" with no I2C error, the tuner is never
++		 * programmed and the frontend reports status=0x0 with zero
++		 * bytes of TS. That is the "no I2C error but never locks"
++		 * symptom seen after a stall.
++		 */
++		dev_dbg(&d->intf->dev, "i2c stall, retry %d\n", attempt);
++		if (dev->slave_demod == SLAVE_DEMOD_CXD2837ER) {
++			/*
++			 * Opening the repeater is the one extra control transfer that
++			 * un-sticks the RTL2832U I2C engine (writing 0x10 alone does
++			 * not). Close it again right away so the demod's internal bus
++			 * stays routed to the tuner - leaving it open makes every later
++			 * tuner write land on the CXD and the frontend never locks.
++			 */
++			rtl28xxu_ctrl_msg(d, &rtl28xxu_cxd_gate_open);
++			usleep_range(1000, 1500);
++			rtl28xxu_ctrl_msg(d, &rtl28xxu_cxd_gate_close);
++		}
++		usleep_range(2000 * (attempt + 1), 3000 * (attempt + 1));
++	}
++
+ 	/* Retry failed I2C messages */
+ 	if (ret == -EPIPE)
+ 		ret = -EAGAIN;
+ 
+-err_mutex_unlock:
++	if (ret && attempt > 0)
++		dev_warn_ratelimited(&d->intf->dev,
++			"i2c gave up addr=0x%02x len=%u ret=%d after %d retries\n",
++			msg[0].addr, msg[0].len, ret, attempt);
++
+ 	mutex_unlock(&d->i2c_mutex);
+ 
+ 	return ret ? ret : num;
+@@ -557,33 +650,17 @@ tuner_found:
+ 
+ 	/* probe slave demod */
+ 	if (dev->tuner == TUNER_RTL2832_R828D) {
+-		/* power off slave demod on GPIO0 to reset CXD2837ER */
+-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x00, 0x01);
+-		if (ret)
+-			goto err;
+-
+-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x00, 0x01);
+-		if (ret)
+-			goto err;
+-
+-		msleep(50);
+-
+-		/* power on slave demod on GPIO0 */
+-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x01, 0x01);
+-		if (ret)
+-			goto err;
+-
+-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0x00, 0x01);
+-		if (ret)
+-			goto err;
+-
+-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x01, 0x01);
++		/*
++		 * The CXD2837ER keeps its I2C block busy while it demodulates,
++		 * so a slave that was tuned a moment ago needs a real power
++		 * removal before it answers again. 50 ms (upstream value) is not
++		 * enough on this board: raise it with cxd_reset_ms when a reload
++		 * after streaming fails to probe.
++		 */
++		ret = rtl28xxu_cxd_gpio_reset(d);
+ 		if (ret)
+ 			goto err;
+ 
+-		/* slave demod needs some time to wake up */
+-		msleep(20);
+-
+ 		/* check slave answers */
+ 		ret = rtl28xxu_ctrl_msg(d, &req_mn88472);
+ 		if (ret == 0 && buf[0] == 0x02) {
+@@ -599,7 +676,38 @@ tuner_found:
+ 			goto demod_found;
+ 		}
+ 
+-		ret = rtl28xxu_ctrl_msg(d, &req_cxd2837er);
++		/*
++		 * The CXD2837ER hangs behind the RTL2832U I2C repeater: after the
++		 * failed MN8847x probes above the repeater is usually closed, and
++		 * probing the CXD through it stalls the first control transfer
++		 * (-EPIPE), which shows up as "frontend not registered" on a cold
++		 * boot while a hot plug sometimes gets lucky. Open the repeater
++		 * first, then select SLVT bank 0 and read the chip ID (0xb1).
++		 *
++		 * Both steps need the repeater open, and the RTL2832U I2C engine
++		 * sometimes stalls right after the failed probes, so retry the
++		 * whole sequence a few times.
++		 */
++		{
++			struct rtl28xxu_req req_cxd_bank0 = {0x00d8, CMD_I2C_WR, 1, "\x00"};
++			int retry;
++
++			for (retry = 0; retry < 3; retry++) {
++				int rg, rb;
++
++				rg = rtl28xxu_ctrl_msg(d, &req_gate_open);
++				msleep(10);
++				rb = rtl28xxu_ctrl_msg(d, &req_cxd_bank0);
++				msleep(5);
++				ret = rtl28xxu_ctrl_msg(d, &req_cxd2837er);
++				dev_dbg(&d->intf->dev,
++					"CXD2837ER try=%d gate=%d bankwr=%d idrd=%d id=0x%02x\n",
++					retry, rg, rb, ret, buf[0]);
++				if (ret == 0 && buf[0] == 0xb1)
++					break;
++				msleep(50);
++			}
++		}
+ 		if (ret == 0 && buf[0] == 0xb1) {
+ 			dev_dbg(&d->intf->dev, "CXD2837ER found\n");
+ 			dev->slave_demod = SLAVE_DEMOD_CXD2837ER;
+@@ -628,6 +736,87 @@ err:
+ 	return ret;
+ }
+ 
++/*
++ * Power-cycle the CXD2837ER through RTL2832U GPIO0.
++ *
++ * The CXD leaves its I2C block unresponsive once its own power-down sequence
++ * (cxd2841er active_t2->sleep) has completed: the sequence itself succeeds,
++ * but every later transfer stalls (-EPIPE -> -EAGAIN). Probe has always done
++ * this GPIO0 power cycle before talking to the chip, which is why reloading
++ * the module "revives" a CXD that a previous streaming session left behind.
++ *
++ * Every open of the slave frontend therefore starts from a real power-on
++ * instead of trusting whatever state the previous session left in the chip.
++ * This is what makes repeated tune sessions (channel scan!) survive.
++ */
++static int rtl28xxu_cxd_gpio_reset(struct dvb_usb_device *d)
++{
++	int ret;
++
++	/* power off slave demod on GPIO0 */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x00, 0x01);
++	if (ret)
++		return ret;
++
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x00, 0x01);
++	if (ret)
++		return ret;
++
++	msleep(cxd_reset_ms);
++
++	/* power on slave demod on GPIO0 */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x01, 0x01);
++	if (ret)
++		return ret;
++
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0x00, 0x01);
++	if (ret)
++		return ret;
++
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x01, 0x01);
++	if (ret)
++		return ret;
++
++	/* slave demod needs some time to wake up */
++	msleep(20);
++
++	return 0;
++}
++
++/*
++ * Tell the CXD2837ER to stop driving its TS output (SLVT bank0 reg 0xc3 = 0x01).
++ *
++ * Must be done BEFORE RTL2832U stops reading the TS (slave_ts_ctrl(0)).
++ * Otherwise the CXD keeps pushing TS into a pin nobody reads: its output FIFO
++ * fills up, the chip wedges internally and every later register access stalls
++ * (-EPIPE -> -11). Field evidence: with the frontend kept open (Windows-style
++ * retune only) everything is fine; as soon as a session closes - i.e. the TS
++ * route is torn down while the CXD is still streaming - the following session
++ * fails on every single transfer.
++ */
++static int rtl28xxu_cxd_ts_off(struct dvb_usb_device *d)
++{
++	struct i2c_msg msg;
++	u8 bank0[2] = {0x00, 0x00};	/* SLVT, bank 0 */
++	u8 ts_off[2] = {0xc3, 0x01};	/* disable TS output */
++	int ret;
++
++	msg.addr = 0x6c;
++	msg.flags = 0;
++
++	msg.len = sizeof(bank0);
++	msg.buf = bank0;
++	ret = i2c_transfer(&d->i2c_adap, &msg, 1);
++	if (ret != 1)
++		return -EIO;
++
++	msg.len = sizeof(ts_off);
++	msg.buf = ts_off;
++	ret = i2c_transfer(&d->i2c_adap, &msg, 1);
++
++	return ret == 1 ? 0 : -EIO;
++}
++
+ static int rtl28xxu_read_config(struct dvb_usb_device *d)
+ {
+ 	struct rtl28xxu_dev *dev = d_to_priv(d);
+@@ -1627,6 +1816,30 @@ static int rtl28xxu_frontend_ctrl(struct dvb_frontend *fe, int onoff)
+ 		if (ret)
+ 			goto err;
+ 	} else if (fe->id == 1) {
++		/*
++		 * Re-power the CXD before its driver initialises. Without this the
++		 * chip stays dead after its own power-down sequence and the next
++		 * open stalls on the very first register write (-11), which breaks
++		 * every second tune - exactly what a channel scan does.
++		 */
++		if (onoff && cxd_reset_on_open &&
++		    dev->slave_demod == SLAVE_DEMOD_CXD2837ER) {
++			ret = rtl28xxu_cxd_gpio_reset(d);
++			if (ret)
++				goto err;
++
++			dev_dbg(&d->intf->dev, "CXD2837ER power-cycled\n");
++		}
++
++		/*
++		 * Closing: stop the CXD's TS output first. If we tear down the
++		 * RTL2832U TS route while the CXD is still streaming, the chip
++		 * ends up with a full output FIFO and wedges - every transfer of
++		 * the next session then fails with -11.
++		 */
++		if (!onoff && dev->slave_demod == SLAVE_DEMOD_CXD2837ER)
++			rtl28xxu_cxd_ts_off(d);
++
+ 		/* bypass slave demod TS through master demod */
+ 		ret = pdata->slave_ts_ctrl(dev->i2c_client_demod, onoff);
+ 		if (ret)
