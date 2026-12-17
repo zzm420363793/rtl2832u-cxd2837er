@@ -132,3 +132,26 @@ and is the fast path, not an error.
   that left the engine stuck) the stick may need to be physically unplugged for
   20–30 s. `uhubctl` VBUS toggles are not a reliable substitute on every hub.
 * Patch licence: GPL-2.0 (kernel code), see `LICENSE`.
+
+---
+
+## Additional patch: GPIO2 reset rescue for wedged CXD2837ER (R2, 2026-12-17)
+
+`patches/999-media-rtl28xxu-cxd-gpio2-reset.patch` (md5 `5568a42713c1e4e59b6d870e4e28d453`)
+
+A CXD2837ER whose RESET line (wired to RTL2832 GPIO2/bit2, active low) powers up
+held in reset stays wedged on I2C (`id = 0xff`) until the stick is unplugged.
+The stock `rtl28xxu` driver only cycles GPIO0, never GPIO2.
+
+* R2 issues one clean GPIO2 reset pulse **inside the CXD probe retry loop only
+  after the first two normal probes fail (`i == 2`)**.  Healthy sticks answer on
+  try 0 and never see the pulse (R1 pulsed unconditionally from
+  `slave_power_cycle()` and wedged odd ports of a 4-stick hub).
+* Module parameters: `cxd_gpio2_reset` (default `1`), `cxd_gpio2_ms` (default `50`).
+* Verified on an7583 with 4 sticks on one hub: adapter0..3 all enumerate
+  (chip ID `0xb1` OK), repeated reloads do not regress.
+* Full patched file for reference: `reference/rtl28xxu-gpio2-final.c`
+  (md5 `5d6cc0aa45a05f26dc3c13c6301aea0e`).
+
+Apply order: works alongside `979-media-cxd2837er-session-fixes.patch`
+(no overlapping hunks; apply 979 first, then 999).

@@ -1,0 +1,104 @@
+media: rtl28xxu: rescue wedged CXD2837ER via GPIO2 reset (on probe failure)
+
+Board measurement (Astrometa 15f4:0131): CXD2837ER RESET is wired directly
+to RTL2832 GPIO2 (bit2), active low.  A demod that powers up held in reset
+stays wedged (I2C id=0xff) until the stick is unplugged.
+
+Issue a clean GPIO2 reset pulse (no pull -> output -> low -> hold -> high)
+from within the CXD probe retry loop, only after the first two normal probes
+fail.  Healthy sticks answer on try 0 and never see the pulse, so unlike an
+unconditional reset this does not wedge sticks in multi-stick hub setups.
+
+Gate with cxd_gpio2_reset (default on) and cxd_gpio2_ms (default 50).
+
+Verified on an7583 with 4 sticks on a hub: all 4 enumerate (adapter0..3,
+chip ID 0xb1 OK) with the reset armed.
+
+--- a/drivers/media/usb/dvb-usb-v2/rtl28xxu.c	2026-12-09 11:43:10.190083000 +0800
++++ b/drivers/media/usb/dvb-usb-v2/rtl28xxu.c	2026-12-17 20:57:51.824255300 +0800
+@@ -50,6 +50,25 @@
+ 	"CXD2837ER chip-ID read attempts (1..64)");
+ 
+ /*
++ * CXD2837ER RESET is wired directly to RTL2832 GPIO2 (bit2), active low.
++ * The stock driver only cycles GPIO0 (the supply enable) and never touches
++ * GPIO2, so a CXD that powers up held in reset stays wedged until the whole
++ * stick is unplugged.  Drive a clean reset pulse on GPIO2 before probing.
++ *
++ * PAD config: SYS_GPIO_CFG0 bits[5:4] = 00 (no pull), direction bit2 = 0
++ * (output), output-enable bit2 = 1, then GPO bit2 low -> hold -> high.
++ */
++static int cxd_gpio2_reset = 1;
++module_param(cxd_gpio2_reset, int, 0644);
++MODULE_PARM_DESC(cxd_gpio2_reset,
++	"assert CXD2837ER RESET via RTL2832 GPIO2 before probing (1 default)");
++
++static int cxd_gpio2_ms = 50;
++module_param(cxd_gpio2_ms, int, 0644);
++MODULE_PARM_DESC(cxd_gpio2_ms,
++	"GPIO2 active-low reset hold time in ms (default 50)");
++
++/*
+  * Expose the slave demodulator as frontend0 and leave the internal RTL2832U
+  * demodulator unregistered.
+  *
+@@ -403,6 +422,40 @@
+ 	return ret ? ret : num;
+ }
+ 
++/* Assert CXD2837ER RESET on GPIO2 (bit2, active low), then release. */
++static int rtl28xxu_cxd_gpio2_reset(struct dvb_usb_device *d)
++{
++	int ret;
++
++	/* CFG0 bits[5:4] = 00: no internal pull on GPIO2 */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_CFG0, 0x00, 0x30);
++	if (ret)
++		return ret;
++	/* direction bit2 = 0: output */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0x00, 0x04);
++	if (ret)
++		return ret;
++	/* output value low first, then enable the pad driver */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x00, 0x04);
++	if (ret)
++		return ret;
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x04, 0x04);
++	if (ret)
++		return ret;
++
++	msleep(cxd_gpio2_ms < 1 ? 1 : cxd_gpio2_ms);
++
++	/* release reset (active low) */
++	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x04, 0x04);
++	if (ret)
++		return ret;
++
++	if (cxd_settle_ms > 0)
++		msleep(cxd_settle_ms);
++
++	return 0;
++}
++
+ /*
+  * Cycle GPIO0, which gates the slave demodulator supply on these sticks.
+  *
+@@ -487,6 +540,18 @@
+ 				msleep(300);
+ 		}
+ 
++		/* GPIO2 is the CXD2837ER RESET line (active low).  A demod that
++		 * powered up wedged will not answer I2C.  After the first two
++		 * normal probes failed, assert one hardware reset pulse and keep
++		 * retrying.  Healthy sticks answer on try 0 and never reach here,
++		 * so they are unaffected by the pulse.
++		 */
++		if (cxd_gpio2_reset && i == 2) {
++			ret = rtl28xxu_cxd_gpio2_reset(d);
++			if (ret)
++				return ret;
++		}
++
+ 		id = 0xff;
+ 		ret = rtl28xxu_gate_ctl(d, 1);
+ 		if (!ret)
