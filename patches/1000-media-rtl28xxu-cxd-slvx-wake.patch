@@ -1,0 +1,175 @@
+media: rtl28xxu: wake CXD2837ER from SLVX shutdown (native wire format)
+
+A CXD2837ER left in cxd2841er shutdown (SLVX 0x15/0x17=1) stops answering
+on SLVT while SLVX still answers.  GPIO0/GPIO2 resets cannot revive it: the
+chip is powered, only its oscillator is gated.  Such a stick is silent after
+soft reboot until a cold power cycle.
+
+Wake it from the probe retry loop, after the I2C gate is open.  Write SLVX
+0x15/0x17=0, 0x02=0, then pulse SLVT SW reset 0x10=1/0x13=0/0x14=0/0x10=0.
+Board measurement: 0x02=0 plus the SW-reset pulse is decisive; 15/17 alone
+never revives SLVT.
+
+Two fixes over earlier attempts that printed a wake but still failed:
+ - Write SLVX registers with the device's native wire format: CMD_I2C_WR
+   wValue=(reg<<8)|addr8 AND a two-byte payload [reg, val].  The one-byte
+   payload (reg only in wValue) reads an ID but does not reliably write the
+   SLVX control registers.  This matches the user-space diagnostic exactly.
+ - Poll SLVT up to 10x50ms for 0xb1 before returning; an earlier version
+   went straight back to the ID read and raced oscillator start-up.
+Wake only when SLVT is silent (id==0xff), on tries 0..1, so healthy or
+slow-starting sticks are never disturbed.  Use rtl28xxu_ctrl_msg(), never
+i2c_transfer() on d->i2c_adap (not ready during read_config()).
+
+---
+--- a/drivers/media/usb/dvb-usb-v2/rtl28xxu.c
++++ b/drivers/media/usb/dvb-usb-v2/rtl28xxu.c
+@@ -34,6 +34,8 @@
+  */
+ /* 7-bit I2C address of the CXD2837ER (SLVT), 0xd8 on the wire */
+ #define CXD2837ER_I2C_ADDR 0x6c
++/* SLVX is the always-on control port, 0xdc on the wire. */
++#define CXD2837ER_SLVX_ADDR8 0xdc
+ static int cxd_settle_ms = 2000;
+ module_param(cxd_settle_ms, int, 0644);
+ MODULE_PARM_DESC(cxd_settle_ms,
+@@ -507,6 +509,99 @@
+ }
+ 
+ /*
++ * CXD2837ER has two I2C ports: SLVT (0xd8) is the main register space, SLVX
++ * (0xdc) is an always-on control block.  cxd2841er's sleep->shutdown sequence
++ * writes SLVX 0x15=1 (oscillator off) and 0x17=1 (demod mode); that makes the
++ * SLVT port stop acknowledging entirely while SLVX still answers.  The probe
++ * below only talks SLVT, so a stick left in shutdown looks dead - and a GPIO0
++ * supply cycle or GPIO2 reset does not help because the chip is still powered,
++ * only its oscillator is gated.
++ *
++ * Wake it by clearing SLVX registers and pulsing the demod SW reset.  This
++ * uses rtl28xxu_ctrl_msg() (the same USB vendor transfers the probe uses),
++ * NOT i2c_transfer() on d->i2c_adap: during read_config() the I2C adapter is
++ * not yet fully usable, and doing a full i2c_transfer there is what made the
++ * earlier attempt hang the box on cold boot.
++ *
++ * Registers/values were measured on the real device (4-stick hub): clearing
++ * 0x15/0x17 alone does NOT revive SLVT; the decisive part is 0x02=0 followed
++ * by the SW-reset pulse 0x10=1 / 0x13=0 / 0x14=0 / 0x10=0.  A bank select
++ * (0x00=0) is issued before each group, matching cxd2841er's own sequences.
++ */
++/* Write one CXD register via CMD_I2C_WR using the EXACT wire format the
++ * user-space diagnostic uses and which was measured to work: wValue =
++ * (reg<<8)|addr8 and a TWO-byte payload [reg, val].  Note reg appears both
++ * in wValue and as payload[0] - the RTL firmware keys on payload[0].  The
++ * generic one-byte form (req_bank0 style) is enough to read an ID but does
++ * NOT reliably write SLVX control registers such as the SW-reset pulse. */
++static int rtl28xxu_cxd_wr8(struct dvb_usb_device *d, u8 addr8, u8 reg, u8 val)
++{
++	u8 buf[2];
++	struct rtl28xxu_req req;
++
++	buf[0] = reg;
++	buf[1] = val;
++	req.value = (reg << 8) | addr8;
++	req.index = CMD_I2C_WR;
++	req.size = 2;
++	req.data = buf;
++	return rtl28xxu_ctrl_msg(d, &req);
++}
++
++static int rtl28xxu_cxd_wake_slvx(struct dvb_usb_device *d)
++{
++	int ret;
++
++	/* SLVX: clear oscillator-disable / demod-mode (0x15, 0x17) */
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x00, 0x00); /* bank 0 */
++	if (ret)
++		return ret;
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x15, 0x00);
++	if (ret)
++		return ret;
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x17, 0x00);
++	if (ret)
++		return ret;
++
++	/* Clear registers, then pulse SLVT SW reset.  This is the decisive
++	 * part that brings SLVT back from shutdown. */
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x02, 0x00);
++	if (ret)
++		return ret;
++	msleep(5);
++
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x00, 0x00); /* bank 0 */
++	if (ret)
++		return ret;
++	rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x10, 0x01); /* assert; may NACK */
++	rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x13, 0x00);
++	rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x14, 0x00);
++	ret = rtl28xxu_cxd_wr8(d, CXD2837ER_SLVX_ADDR8, 0x10, 0x00); /* deassert */
++	if (ret)
++		return ret;
++	msleep(5);
++
++	/* Poll SLVT until it answers 0xb1.  The user-space wake2 sequence
++	 * succeeds only because it waits here; going straight back to the ID
++	 * read (as R11 did) races the demod's oscillator start-up. */
++	{
++		u8 id = 0xff;
++		struct rtl28xxu_req req_id = {0xfdd8, CMD_I2C_RD, 1, &id};
++		int k;
++		for (k = 0; k < 10; k++) {
++			msleep(50);
++			id = 0xff;
++			ret = rtl28xxu_cxd_wr8(d, CXD2837ER_I2C_ADDR<<1, 0x00, 0x00);
++			if (!ret)
++				ret = rtl28xxu_ctrl_msg(d, &req_id);
++			if (!ret && id == 0xb1)
++				return 0;
++		}
++		return -ETIMEDOUT;
++	}
++}
++
++/*
+  * Read the CXD2837ER chip ID: SLVT bank 0, register 0xfd, expect 0xb1.
+  *
+  * Returns 0 when the chip answered with its ID, -ENODEV when something
+@@ -567,6 +662,39 @@
+ 		if (!ret)
+ 			answered = 1;
+ 
++		/* A stick left in CXD shutdown (SLVT silent, SLVX alive) does not
++		 * answer the ID read above.  Wake it through SLVX using plain USB
++		 * vendor transfers, with the I2C gate already open (this is the
++		 * same context the user-space diagnostic uses).  Only try 0..1,
++		 * and only when SLVT was actually silent (id==0xff with error),
++		 * so a merely slow-starting demod that answers but with a wrong
++		 * ID is not disturbed by the SW reset pulse.  Healthy sticks
++		 * return 0 above and never run this.
++		 */
++		/* Wake whenever SLVT reads back 0xff (silent) - in shutdown the
++		 * vendor read often SUCCEEDS (ret==0) yet returns all-ones 0xff,
++		 * so requiring ret!=0 here skips exactly the wedges we must wake. */
++		if (i < 2 && id == 0xff) {
++			int wr;
++			dev_info(&d->intf->dev,
++				 "CXD2837ER try=%d SLVT silent, waking via SLVX\n", i);
++			wr = rtl28xxu_cxd_wake_slvx(d);
++			if (wr)
++				dev_info(&d->intf->dev,
++					 "CXD2837ER wake via SLVX failed ret=%d\n", wr);
++			if (wr == 0) {
++				dev_info(&d->intf->dev,
++					 "CXD2837ER woken via SLVX\n");
++				/* wake() already polled SLVT to 0xb1; confirm and
++				 * finish in this same try instead of waiting. */
++				id = 0xff;
++				if (!rtl28xxu_ctrl_msg(d, &req_bank0) &&
++				    !rtl28xxu_ctrl_msg(d, &req_id) &&
++				    id == 0xb1)
++					return 0;
++			}
++		}
++
+ 		dev_dbg(&d->intf->dev,
+ 			"CXD2837ER probe try=%d ret=%d id=0x%02x\n",
+ 			i, ret, id);

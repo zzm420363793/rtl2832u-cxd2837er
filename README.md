@@ -155,3 +155,49 @@ The stock `rtl28xxu` driver only cycles GPIO0, never GPIO2.
 
 Apply order: works alongside `979-media-cxd2837er-session-fixes.patch`
 (no overlapping hunks; apply 979 first, then 999).
+
+---
+
+## Additional patch: wake CXD2837ER from SLVX shutdown after soft reboot (R13, 2026-12-19)
+
+`patches/1000-media-rtl28xxu-cxd-slvx-wake.patch` (md5 `64eca44830dc12bd130a91ebdf18a2af`)
+
+A soft reboot leaves the CXD2837ER in the `cxd2841er` shutdown state
+(SLVX `0x15`/`0x17` = 1).  Its SLVT port (`0x6c` / `0xd8`) stops answering
+while the always-on SLVX port (`0x6d` / `0xdc`) still answers.  GPIO0/GPIO2
+resets cannot revive it: the chip is powered, only its oscillator is gated.
+On a 4-stick hub a warm reboot left only 2/4 sticks recognised; a cold power
+cycle was required.
+
+What the patch does, inside `rtl28xxu_cxd_probe()`'s retry loop **after the
+I2C gate is opened**:
+
+* Only when SLVT is silent (`id == 0xff`) on tries 0..1, wake it through SLVX:
+  write `0x15=0`, `0x17=0`, `0x02=0`, then pulse SLVT SW reset
+  (`0x10=1` → `0x13=0` → `0x14=0` → `0x10=0`).  Board measurement: the
+  `0x02=0` clear plus SW-reset pulse is the decisive part; `15/17` alone never
+  revives SLVT.
+* Write SLVX registers with the device's native 2-byte wire format
+  (`wValue=(reg<<8)|0xdc` **and** payload `[reg, val]`).  A 1-byte payload
+  (register only in `wValue`) reads an ID but does not reliably write the SLVX
+  control registers in a real shutdown state.
+* Poll SLVT up to 10 × 50 ms until it answers `0xb1` (measured ~122 ms).
+* Use `rtl28xxu_ctrl_msg()` (plain USB vendor transfers), **not**
+  `i2c_transfer()` on `d->i2c_adap` — the I2C adapter is not ready during
+  `read_config()` and wedges the box on cold boot.
+* Healthy sticks answer on try 0 and never enter this path; slow-starting
+  demods on tries 2..5 are not disturbed by the reset pulse.
+
+Verified on an7583 with 4 sticks on one hub:
+
+| Scenario | Result |
+|---|---|
+| Cold power cycle (router + hub 30 s) | 4/4 adapters, wake on 1-2.1 only |
+| Soft reboot (`reboot`) ×2 | 4/4 adapters every time |
+| dmesg | `CXD2837ER try=0 SLVT silent, waking via SLVX` → `CXD2837ER woken via SLVX` (~122 ms) → `CXD2837ER found` |
+
+Apply order: `979` → `999` → `1000`; patch 1000 is generated against the
+rtl28xxu.c state after 999 and will not apply without it.
+
+Full patched file for reference: `reference/rtl28xxu-r13-slvx-wake.c`
+(md5 `4d27c79c3c122f42eb1571842501829c`).

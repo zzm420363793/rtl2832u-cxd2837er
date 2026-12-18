@@ -99,3 +99,37 @@ Fix: open the repeater, select SLVT bank 0 (`0x00 = 0x00`), read chip ID `0xfd`
 * `uhubctl` / GPIO0 power pulses shorter than ~20 s: the chip does not recover.
 * Increasing the probe power-off time beyond ~200 ms: no additional benefit once the
   TS teardown order is correct.
+
+## 6. Soft reboot leaves CXD2837ER in SLVX shutdown (R13)
+
+After a warm reboot (`reboot`) some CXD2837ER sticks come back silent on their
+SLVT port (`0x6c`, wire `0xd8`) while the SLVX port (`0x6d`, wire `0xdc`) still
+answers `0xb1`.  The chip is in the `cxd2841er` shutdown state (SLVX registers
+`0x15`/`0x17` = 1): powered, but its oscillator/demod is gated.  Neither a
+GPIO0/GPIO2 power cycle nor a module reload revives it; only a cold power
+cycle does.  On a 4-stick hub a warm reboot left 2/4 (earlier driver attempts
+1/4), cold boot 4/4.
+
+Wake path that works (user-space and driver verified):
+
+1. Open the RTL2832U I2C repeater (`gate_ctl(d, 1)`).
+2. Write SLVX `0x15=0`, `0x17=0`, `0x02=0` (clear shutdown/oscillator gates).
+3. Pulse SLVT SW reset: `0x10=1`, `0x13=0`, `0x14=0`, `0x10=0`.
+4. Poll SLVT register `0xfd` for `0xb1` (10 × 50 ms; measured ~122 ms).
+
+Two non-obvious details that made earlier attempts fail even though the wake
+function printed "woken":
+
+* **Wire format.** `CMD_I2C_WR` to SLVX must send the native 2-byte payload
+  `[reg, val]` (`wValue = (reg << 8) | 0xdc`).  A 1-byte payload (register only
+  in `wValue`) works for register reads and for simulated sleep, but on a real
+  shutdown state the SLVX control registers are not written.
+* **Timing/order.** The wake must run after the I2C gate is open, and the driver
+  must poll for `0xb1` instead of immediately re-reading the ID (oscillator
+  start-up races).  Wake only when SLVT is silent (`id == 0xff`) on tries 0..1;
+  try 0 success on healthy sticks never reaches it.
+
+The sequence is issued with plain USB vendor transfers (`rtl28xxu_ctrl_msg`),
+not `i2c_transfer()` on `d->i2c_adap`: during `read_config()` the adapter is not
+ready yet, and an `i2c_transfer()`-based wake wedged the box in a reboot loop on
+cold boot.

@@ -61,3 +61,36 @@ cxd2841er: init_tc skipped (chip alive, state=3)
 at `dev_dbg` level on the 2nd and later opens — this is the intended fast path.
 With `skip_sleep=0` the old (failing) behaviour comes back, which is useful for
 confirming the diagnosis.
+
+## 5. CXD2837ER SLVX wake after reboot (R13, an7583, 4 sticks on one hub)
+
+Setup: 4 × Astrometa `15f4:0131` on one hub, an7583 router, kernel 6.18.52,
+`dvb-usb-rtl28xxu.ko` = `691d9b6d` (R13 patch 1000 applied on top of 999).
+
+| Scenario | FE0 | FE1 | FE2 | FE3 | Wake log |
+|---|---|---|---|---|---|
+| Cold boot (router + hub unplugged 30 s) | OK | OK | OK | OK | 1-2.1 woken, others try0 |
+| Soft reboot (user) | OK | OK | OK | OK | 1-2.1 woken, others try0 |
+| Soft reboot (`reboot` remotely) | OK | OK | OK | OK | 1-2.1 woken, others try0 |
+
+Representative dmesg:
+
+```
+dvb_usb_rtl28xxu 1-2.1:1.0: CXD2837ER try=0 SLVT silent, waking via SLVX
+dvb_usb_rtl28xxu 1-2.1:1.0: CXD2837ER woken via SLVX
+dvb_usb_rtl28xxu 1-2.1:1.0: CXD2837ER found
+usb 1-2.1: DVB: registering adapter 0 frontend 0 (Sony CXD2837ER DVB-T/T2/C demodulator)...
+dvb_usb_rtl28xxu 1-2.2:1.0: CXD2837ER found
+dvb_usb_rtl28xxu 1-2.3:1.0: CXD2837ER found
+dvb_usb_rtl28xxu 1-2.4:1.0: CXD2837ER found
+```
+
+`try=0 SLVT silent → woken` takes ~122 ms. Before R13 a soft reboot left 2/4
+(the R2 driver), and the earlier R11 attempt left 1/4 after cold boot.
+
+User-space diagnosis that established the sequence: unbind a failed stick, use
+`usbfs` `CMD_I2C_WR`/`CMD_I2C_RD` to confirm SLVT reads `0xff` while SLVX reads
+`0xb1`, then write SLVX `0x15=0`, `0x17=0`, `0x02=0`, pulse SLVT SW reset
+(`0x10=1/0x13=0/0x14=0/0x10=0`), poll `0xfd` → `0xb1` immediately.
+Control experiment: clearing `0x15/0x17` alone never revived SLVT; the
+`0x02=0` clear plus SW-reset pulse is the decisive part.
